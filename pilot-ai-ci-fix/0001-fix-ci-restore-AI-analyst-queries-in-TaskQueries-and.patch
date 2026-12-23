@@ -1,0 +1,327 @@
+From cb57247031f044daf5b34aeeee99515d76c7aad4 Mon Sep 17 00:00:00 2001
+From: ADAM-AMAZIANE <adamamaziane2005@gmail.com>
+Date: Wed, 23 Dec 2026 09:35:40 +0000
+Subject: [PATCH] fix(ci): restore AI analyst queries in TaskQueries and
+ compile-fix NotificationsIT
+
+The notifications refactor dropped the AI analyst surface (findOverdue,
+findBlocked, milestoneStatus, workload + their records and MAX_ROWS) from
+TaskQueries/TaskQueriesService, which broke the compile of
+ProjectAnalystTools (merged on main via #28) and, through it, the Backend
+CI job and the Docker image build. Restores that surface unchanged while
+keeping the notifications changes (TaskSummary now carries reporterId and
+assigneeId).
+
+NotificationsIT also failed to compile: inject the server port via
+@Value like the other ITs, pass the HttpResponse to the json() helper,
+read the body before JsonPath in two version lookups, and take the
+assignee id as UUID.
+---
+ .../java/com/flowpilot/tasks/TaskQueries.java |  49 ++++++-
+ .../application/TaskQueriesService.java       | 130 +++++++++++++++++-
+ .../notifications/NotificationsIT.java        |  17 ++-
+ 3 files changed, 188 insertions(+), 8 deletions(-)
+
+diff --git a/backend/src/main/java/com/flowpilot/tasks/TaskQueries.java b/backend/src/main/java/com/flowpilot/tasks/TaskQueries.java
+index 25f4893..a07458c 100644
+--- a/backend/src/main/java/com/flowpilot/tasks/TaskQueries.java
++++ b/backend/src/main/java/com/flowpilot/tasks/TaskQueries.java
+@@ -1,12 +1,20 @@
+ package com.flowpilot.tasks;
+ 
++import java.time.LocalDate;
++import java.util.List;
+ import java.util.Optional;
+ import java.util.UUID;
+ 
++import com.flowpilot.projects.ProjectScope;
++
+ /**
+  * Read-side operations on tasks, for other modules (notably {@code collaboration}, which validates
+  * that a comment's task exists in the URL's project before attaching it, and renders activity
+- * summaries with the human task key).
++ * summaries with the human task key), and the read-only project data the AI analyst's tools use
++ * ({@code ai}: overdue and blocked tasks, milestone progress, team workload).
++ *
++ * <p>The project-data methods take a {@link ProjectScope}: the organization and project come from
++ * it, never from the caller's arguments, and each method re-checks PROJECT_READ. Limits are capped.
+  */
+ public interface TaskQueries {
+ 
+@@ -34,4 +42,43 @@ public interface TaskQueries {
+             return projectKey + "-" + number;
+         }
+     }
++
++    /** The most rows any project-data method returns, whatever limit is asked for. */
++    int MAX_ROWS = 50;
++
++    /** Open tasks (not DONE or CANCELLED) whose due date is before {@code today}, most overdue first. */
++    List<OverdueTask> findOverdue(ProjectScope scope, LocalDate today, int limit);
++
++    /** Open tasks that depend on at least one task that is not finished yet, with those blockers. */
++    List<BlockedTask> findBlocked(ProjectScope scope, int limit);
++
++    /** Open milestones with their due date and how many of their tasks are finished, soonest first. */
++    List<MilestoneProgress> milestoneStatus(ProjectScope scope, LocalDate today, int limit);
++
++    /**
++     * Open work per assignee, including assignees without a project member row (organization owners
++     * and admins). Tasks nobody is assigned to come back as one row with a null user.
++     */
++    List<MemberWorkload> workload(ProjectScope scope, LocalDate today);
++
++    record OverdueTask(String key, String title, String status, String priority, LocalDate dueDate,
++                       int daysOverdue, String assigneeName, Integer estimatePoints) {
++    }
++
++    record BlockedTask(String key, String title, String status, String priority, LocalDate dueDate,
++                       String assigneeName, List<String> blockedByKeys) {
++    }
++
++    /** "M-3" style key, the milestone's number in its project. */
++    record MilestoneProgress(String key, String name, LocalDate dueDate, boolean overdue, int totalTasks,
++                             int doneTasks, int openTasks) {
++    }
++
++    /**
++     * @param weeklyCapacityPoints null when unknown: no member row, or a capacity of 0 (never set)
++     * @param overloaded           open points above a known capacity; false when the capacity is unknown
++     */
++    record MemberWorkload(UUID userId, String displayName, Integer weeklyCapacityPoints, int openTasks,
++                          int openPoints, int overdueTasks, boolean overloaded) {
++    }
+ }
+ diff --git a/backend/src/main/java/com/flowpilot/tasks/internal/application/TaskQueriesService.java b/backend/src/main/java/com/flowpilot/tasks/internal/application/TaskQueriesService.java
+index 7337e67..f7f4fa0 100644
+--- a/backend/src/main/java/com/flowpilot/tasks/internal/application/TaskQueriesService.java
++++ b/backend/src/main/java/com/flowpilot/tasks/internal/application/TaskQueriesService.java
+@@ -1,28 +1,39 @@
+ package com.flowpilot.tasks.internal.application;
+ 
++import java.time.LocalDate;
++import java.time.temporal.ChronoUnit;
++import java.util.Arrays;
++import java.util.List;
+ import java.util.Optional;
+ import java.util.UUID;
+ 
++import org.springframework.jdbc.core.simple.JdbcClient;
+ import org.springframework.stereotype.Service;
+ import org.springframework.transaction.annotation.Transactional;
+ 
++import com.flowpilot.projects.ProjectPermission;
+ import com.flowpilot.projects.ProjectQueries;
++import com.flowpilot.projects.ProjectScope;
+ import com.flowpilot.tasks.TaskQueries;
+ import com.flowpilot.tasks.internal.persistence.TaskRepository;
+ 
+ /**
+  * Implements {@link TaskQueries}: project-scoped task existence checks and task summaries for other
+- * modules (comments validate their task; the activity feed renders "{@code FP-42}" style keys).
++ * modules (comments validate their task; the activity feed renders "{@code FP-42}" style keys; the
++ * notifications module addresses the reporter and assignee of a commented task), and the read-only
++ * project data behind the AI analyst's tools (plain SQL, read-only transactions).
+  */
+ @Service
+ class TaskQueriesService implements TaskQueries {
+ 
+     private final TaskRepository tasks;
+     private final ProjectQueries projectQueries;
++    private final JdbcClient jdbc;
+ 
+-    TaskQueriesService(TaskRepository tasks, ProjectQueries projectQueries) {
++    TaskQueriesService(TaskRepository tasks, ProjectQueries projectQueries, JdbcClient jdbc) {
+         this.tasks = tasks;
+         this.projectQueries = projectQueries;
++        this.jdbc = jdbc;
+     }
+ 
+     @Override
+@@ -39,4 +50,119 @@ class TaskQueriesService implements TaskQueries {
+                 .map(task -> new TaskSummary(task.getId(), projectQueries.keyOf(orgId, projectId),
+                         task.getNumber(), task.getTitle(), task.getReporterId(), task.getAssigneeId()));
+     }
++
++    // ------------------------------------------------------------ project data (AI analyst tools)
++
++    private static final String OPEN = "t.status NOT IN ('DONE', 'CANCELLED') AND t.deleted_at IS NULL";
++
++    @Override
++    @Transactional(readOnly = true)
++    public List<OverdueTask> findOverdue(ProjectScope scope, LocalDate today, int limit) {
++        scope.require(ProjectPermission.PROJECT_READ);
++        String key = projectQueries.keyOf(scope.orgId(), scope.projectId());
++        return jdbc.sql("""
++                SELECT t.number, t.title, t.status, t.priority, t.due_date, t.estimate_points, u.display_name
++                FROM task t
++                LEFT JOIN app_user u ON u.id = t.assignee_id
++                WHERE t.org_id = :orgId AND t.project_id = :projectId AND %s AND t.due_date < :today
++                ORDER BY t.due_date ASC, t.number ASC
++                LIMIT :limit
++                """.formatted(OPEN))
++                .param("orgId", scope.orgId()).param("projectId", scope.projectId())
++                .param("today", today).param("limit", cap(limit))
++                .query((rs, n) -> {
++                    LocalDate due = rs.getObject("due_date", LocalDate.class);
++                    return new OverdueTask(key + "-" + rs.getInt("number"), rs.getString("title"),
++                            rs.getString("status"), rs.getString("priority"), due,
++                            (int) ChronoUnit.DAYS.between(due, today), rs.getString("display_name"),
++                            rs.getObject("estimate_points", Integer.class));
++                })
++                .list();
++    }
++
++    @Override
++    @Transactional(readOnly = true)
++    public List<BlockedTask> findBlocked(ProjectScope scope, int limit) {
++        scope.require(ProjectPermission.PROJECT_READ);
++        String key = projectQueries.keyOf(scope.orgId(), scope.projectId());
++        return jdbc.sql("""
++                SELECT t.number, t.title, t.status, t.priority, t.due_date, u.display_name,
++                       string_agg(b.number::text, ',' ORDER BY b.number) AS blockers
++                FROM task t
++                JOIN task_dependency d ON d.task_id = t.id AND d.org_id = t.org_id AND d.project_id = t.project_id
++                JOIN task b ON b.id = d.depends_on_task_id AND b.org_id = t.org_id AND b.project_id = t.project_id
++                     AND b.deleted_at IS NULL AND b.status NOT IN ('DONE', 'CANCELLED')
++                LEFT JOIN app_user u ON u.id = t.assignee_id
++                WHERE t.org_id = :orgId AND t.project_id = :projectId AND %s
++                GROUP BY t.id, t.number, t.title, t.status, t.priority, t.due_date, u.display_name
++                ORDER BY t.due_date ASC NULLS LAST, t.number ASC
++                LIMIT :limit
++                """.formatted(OPEN))
++                .param("orgId", scope.orgId()).param("projectId", scope.projectId()).param("limit", cap(limit))
++                .query((rs, n) -> new BlockedTask(key + "-" + rs.getInt("number"), rs.getString("title"),
++                        rs.getString("status"), rs.getString("priority"), rs.getObject("due_date", LocalDate.class),
++                        rs.getString("display_name"),
++                        Arrays.stream(rs.getString("blockers").split(",")).map(number -> key + "-" + number).toList()))
++                .list();
++    }
++
++    @Override
++    @Transactional(readOnly = true)
++    public List<MilestoneProgress> milestoneStatus(ProjectScope scope, LocalDate today, int limit) {
++        scope.require(ProjectPermission.PROJECT_READ);
++        return jdbc.sql("""
++                SELECT m.number, m.name, m.due_date,
++                       count(t.id) AS total,
++                       count(t.id) FILTER (WHERE t.status = 'DONE') AS done,
++                       count(t.id) FILTER (WHERE t.status NOT IN ('DONE', 'CANCELLED')) AS open
++                FROM milestone m
++                LEFT JOIN task t ON t.milestone_id = m.id AND t.org_id = m.org_id AND t.project_id = m.project_id
++                     AND t.deleted_at IS NULL
++                WHERE m.org_id = :orgId AND m.project_id = :projectId AND m.status = 'OPEN'
++                GROUP BY m.id, m.number, m.name, m.due_date
++                ORDER BY m.due_date ASC NULLS LAST, m.number ASC
++                LIMIT :limit
++                """)
++                .param("orgId", scope.orgId()).param("projectId", scope.projectId()).param("limit", cap(limit))
++                .query((rs, n) -> {
++                    LocalDate due = rs.getObject("due_date", LocalDate.class);
++                    return new MilestoneProgress("M-" + rs.getInt("number"), rs.getString("name"), due,
++                            due != null && due.isBefore(today), rs.getInt("total"), rs.getInt("done"),
++                            rs.getInt("open"));
++                })
++                .list();
++    }
++
++    @Override
++    @Transactional(readOnly = true)
++    public List<MemberWorkload> workload(ProjectScope scope, LocalDate today) {
++        scope.require(ProjectPermission.PROJECT_READ);
++        // grouped by assignee, not by member row: owners and admins work on projects without one
++        return jdbc.sql("""
++                SELECT t.assignee_id, u.display_name, NULLIF(m.weekly_capacity_points, 0) AS capacity,
++                       count(t.id) AS open_tasks,
++                       COALESCE(sum(t.estimate_points), 0) AS open_points,
++                       count(t.id) FILTER (WHERE t.due_date < :today) AS overdue
++                FROM task t
++                LEFT JOIN app_user u ON u.id = t.assignee_id
++                LEFT JOIN project_member m ON m.user_id = t.assignee_id AND m.project_id = t.project_id
++                     AND m.org_id = t.org_id
++                WHERE t.org_id = :orgId AND t.project_id = :projectId AND %s
++                GROUP BY t.assignee_id, u.display_name, m.weekly_capacity_points
++                ORDER BY open_points DESC, u.display_name ASC NULLS LAST
++                """.formatted(OPEN))
++                .param("orgId", scope.orgId()).param("projectId", scope.projectId()).param("today", today)
++                .query((rs, n) -> {
++                    Integer capacity = rs.getObject("capacity", Integer.class);
++                    int points = rs.getInt("open_points");
++                    return new MemberWorkload(rs.getObject("assignee_id", UUID.class), rs.getString("display_name"),
++                            capacity, rs.getInt("open_tasks"), points, rs.getInt("overdue"),
++                            capacity != null && points > capacity);
++                })
++                .list();
++    }
++
++    private static int cap(int limit) {
++        return Math.max(1, Math.min(limit, MAX_ROWS));
++    }
+ }
+ diff --git a/backend/src/test/java/com/flowpilot/notifications/NotificationsIT.java b/backend/src/test/java/com/flowpilot/notifications/NotificationsIT.java
+index c9cd1c6..0401276 100644
+--- a/backend/src/test/java/com/flowpilot/notifications/NotificationsIT.java
++++ b/backend/src/test/java/com/flowpilot/notifications/NotificationsIT.java
+@@ -2,9 +2,13 @@ package com.flowpilot.notifications;
+ 
+ import static org.assertj.core.api.Assertions.assertThat;
+ 
++import java.net.http.HttpResponse;
++import java.util.UUID;
++
+ import org.junit.jupiter.api.BeforeEach;
+ import org.junit.jupiter.api.Test;
+ import org.springframework.beans.factory.annotation.Autowired;
++import org.springframework.beans.factory.annotation.Value;
+ import org.springframework.boot.test.context.SpringBootTest;
+ import org.springframework.boot.test.context.SpringBootTest.WebEnvironment;
+ import org.springframework.context.annotation.Import;
+@@ -26,6 +30,9 @@ import com.jayway.jsonpath.JsonPath;
+ @Import(RecordingInvitationMailer.Config.class)
+ class NotificationsIT extends PostgresIntegrationTest {
+ 
++    @Value("${local.server.port}")
++    int port;
++
+     @Autowired
+     RecordingInvitationMailer mailer;
+ 
+@@ -75,7 +82,7 @@ class NotificationsIT extends PostgresIntegrationTest {
+     @Test
+     void reassigningTask_notifiesOnlyTheNewAssignee() {
+         String task = createTask("Changing hands", contributor.id());
+-        long version = JsonPath.<Integer>read(http.get(taskPath(task), owner.auth()), "$.version");
++        long version = JsonPath.<Integer>read(http.get(taskPath(task), owner.auth()).body(), "$.version");
+         var reassigned = http.send("PATCH", taskPath(task),
+                 "{\"assigneeId\":\"%s\",\"version\":%d}".formatted(manager.id(), version), owner.auth());
+         assertThat(reassigned.statusCode()).as(reassigned.body()).isEqualTo(200);
+@@ -90,7 +97,7 @@ class NotificationsIT extends PostgresIntegrationTest {
+     @Test
+     void updatingWithoutChangingTheAssignee_notifiesNobody() {
+         String task = createTask("Stable assignment", contributor.id());
+-        long version = JsonPath.<Integer>read(http.get(taskPath(task), owner.auth()), "$.version");
++        long version = JsonPath.<Integer>read(http.get(taskPath(task), owner.auth()).body(), "$.version");
+         http.send("PATCH", taskPath(task),
+                 "{\"title\":\"Renamed but same assignee\",\"assigneeId\":\"%s\",\"version\":%d}"
+                         .formatted(contributor.id(), version),
+@@ -183,7 +190,7 @@ class NotificationsIT extends PostgresIntegrationTest {
+         return Long.parseLong(json(http.get("/api/v1/notifications/unread-count", user.auth()), "$.count"));
+     }
+ 
+-    private String createTask(String title, String assigneeId) {
++    private String createTask(String title, UUID assigneeId) {
+         var created = http.postJson(
+                 "/api/v1/orgs/" + orgId + "/projects/" + projectId + "/tasks",
+                 "{\"title\":\"%s\",\"assigneeId\":\"%s\"}".formatted(title, assigneeId),
+@@ -222,7 +229,7 @@ class NotificationsIT extends PostgresIntegrationTest {
+         assertThat(added.statusCode()).as(added.body()).isEqualTo(200);
+     }
+ 
+-    private static String json(String body, String path) {
+-        return String.valueOf((Object) JsonPath.read(body, path));
++    private static String json(HttpResponse<String> response, String path) {
++        return String.valueOf((Object) JsonPath.read(response.body(), path));
+     }
+ }
+-- 
+2.47.3
