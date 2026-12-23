@@ -92,7 +92,7 @@ index 25f4893..a07458c 100644
 +                          int openPoints, int overdueTasks, boolean overloaded) {
 +    }
  }
- diff --git a/backend/src/main/java/com/flowpilot/tasks/internal/application/TaskQueriesService.java b/backend/src/main/java/com/flowpilot/tasks/internal/application/TaskQueriesService.java
+diff --git a/backend/src/main/java/com/flowpilot/tasks/internal/application/TaskQueriesService.java b/backend/src/main/java/com/flowpilot/tasks/internal/application/TaskQueriesService.java
 index 7337e67..f7f4fa0 100644
 --- a/backend/src/main/java/com/flowpilot/tasks/internal/application/TaskQueriesService.java
 +++ b/backend/src/main/java/com/flowpilot/tasks/internal/application/TaskQueriesService.java
@@ -258,7 +258,7 @@ index 7337e67..f7f4fa0 100644
 +        return Math.max(1, Math.min(limit, MAX_ROWS));
 +    }
  }
- diff --git a/backend/src/test/java/com/flowpilot/notifications/NotificationsIT.java b/backend/src/test/java/com/flowpilot/notifications/NotificationsIT.java
+diff --git a/backend/src/test/java/com/flowpilot/notifications/NotificationsIT.java b/backend/src/test/java/com/flowpilot/notifications/NotificationsIT.java
 index c9cd1c6..0401276 100644
 --- a/backend/src/test/java/com/flowpilot/notifications/NotificationsIT.java
 +++ b/backend/src/test/java/com/flowpilot/notifications/NotificationsIT.java
